@@ -13,11 +13,8 @@ class Section:
         self.teacher_List = teacher_List
         self.acceptable_rooms = acceptable_room_types
         self.section_type = section_type
-        if int(self.hour_length) <= 4:
-            self.slot_length = math.ceil(float(hour_length) / 2)
-        else:
-            self.slot_length = 4
+        self.slot_length = math.ceil(float(hour_length) / 2)
         self.combined_ID = subject_ID
         for sec in section_ID:
             self.combined_ID = f"{self.combined_ID}_{sec}"
-        self.combined_ID = f"{self.combined_ID}{discriminator}"
+        self.combined_ID = f"{self.combined_ID}_{self.section_type}{discriminator}"
