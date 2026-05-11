@@ -1,5 +1,3 @@
-Data/
-TestData/
-TestResult/
-RealData/
 __pycache__/
+ConstraintsTestData/
+CS Data/

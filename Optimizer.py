@@ -1,305 +1,293 @@
 from pulp import *
-from Room import Room
-from Teacher import Teacher
-from Section import Section
-from Timeslots_Enum import Timeslot as Timeslot, Days
+from RoomObject import RoomObject
+from SectionObject import SectionObject
 from Database import database
+from TeacherObject import TeacherObject
+import time
 
-def desirability_score(section, timeslot, room, teachers_dict):
+Timeslot = [i for i in range(36)]
+Days = [i for i in range(6)]
+
+def assignment_score(section: SectionObject, room: RoomObject):
     score = 0
-    for teacher in section.teacher_List:
-        teacher_obj = teachers_dict[teacher]
-        if timeslot in teacher_obj.preferred_times:
-            score += 1
-
-    # Logic goes here to calculate score based on section, timeslot, room, and teacher preferences.
+    faculty_match = 10
+    department_match = 1
+    if(section.faculty == room.faculty):
+        score = score + faculty_match
+    if(section.department == room.department):
+        score = score + department_match
     return score
 
 def section_room_compatibility(section, room):
-    return (room.room_type in section.acceptable_rooms) and (room.capacity >= section.enrollment_limit)
+    if room.capacity < section.enrollment:
+        return False
+    for acceptable_type in section.acceptable_roomtype:
+        if acceptable_type in room.type:
+            return True
+    return False
 
 def section_timeslot_compatibility(section, timeslot, student_exceptions_list,teachers_dict):
-    section_teachers = section.teacher_List
+    section_teachers = section.teacher
     for teacher in section_teachers:
         teacher_obj = teachers_dict[teacher]
-        if timeslot in teacher_obj.unavailable_times:
+        if teacher_obj.unavailable_times and timeslot in teacher_obj.unavailable_times:
             return False
     
-    if (section.department_ID, section.year, timeslot) in student_exceptions_list:
-        return False
+    for y in section.year:
+        if (section.faculty, section.department, y, timeslot) in student_exceptions_list:
+            return False
 
-    if (section.hour_length == 4 and timeslot.value % 6 == 4) or timeslot.value >= 34:
+    if ((section.hour == 4 or section.hour == 2) and timeslot % 6 == 5) or timeslot >= 34:
         return False
 
     return True
 
-def section_section_compatibility(section1, section2):
-    if set(section1.teacher_List).intersection(set(section2.teacher_List)):
-        # TODO: some section may share teachers but still be compatible
-        return False
-    if section1.department_ID == section2.department_ID and section1.year == section2.year:
-        if section1.subject_ID != section2.subject_ID:
-            if section1.year == 0:
-                return True
-            else:
-                return False
-        else:
-            if set(section1.section_ID).intersection(set(section2.paired_section_ID)) or set(section2.section_ID).intersection(set(section1.paired_section_ID)):
-                return False
-            else:
-                return True
+def student_range_overlap(section1, section2, section_ranges):
+    key1 = (section1.subject_id, section1.type)
+    key2 = (section2.subject_id, section2.type)
+    total_sections1 = section_ranges[key1][1] - section_ranges[key1][0] + 1
+    total_sections2 = section_ranges[key2][1] - section_ranges[key2][0] + 1
+    # normalize the student range to be between 0 and 1, where 0 represents the first student in the first section, and 1 represents the the last student in the last section
+    student_range1 = [(section1.true_section - section_ranges[key1][0]) / total_sections1, (section1.true_section - section_ranges[key1][0] + 1) / total_sections1]
+    student_range2 = [(section2.true_section - section_ranges[key2][0]) / total_sections2, (section2.true_section - section_ranges[key2][0] + 1) / total_sections2]
+    if min(student_range1[1], student_range2[1]) > max(student_range1[0], student_range2[0]):
+        return True
+    return False
+
+def section_section_compatibility(section1, section2, section_ranges):
+    for t1 in section1.teacher:
+        if t1 in section2.teacher:
+            return False
+    if section1.isElective and section2.isElective:
+        return True
+    if section1.faculty == section2.faculty and section1.department == section2.department:
+        for y1 in section1.year:
+            if y1 in section2.year:
+                if student_range_overlap(section1, section2, section_ranges):
+                    return False
+                else:
+                    break
     return True
 
-def generate_timetable(rooms, teachers, sections, student_exceptions_list = [], timelimit = 300, max_days_weight = 50, preference_weight = 1):
+def generate_timetable(rooms, teachers, sections, student_exceptions_list = [],timelimit=300):
+
+    day_weight = 1
+    room_score_weight = len(rooms)+1
+
     # take lists of Room, Teacher, and Section objects as input
 
     # create dict of all data
-    Rooms_Dict = {r.combined_name: r for r in rooms}
-    Teachers_Dict = {t.teacher_name: t for t in teachers}
-    Sections_Dict = {s.combined_ID: s for s in sections}
+    Rooms_Dict = {r.identifier(): r for r in rooms}
+    Teachers_Dict = {t.identifier(): t for t in teachers}
+    Sections_Dict = {s.identifier(): s for s in sections}
+
+    # create the start and end range of section number for each combination of
+    # subject_id and subject type (theory or practical)
+    section_ranges = {}
+    for s in sections:
+        key = (s.subject_id, s.type)
+        if key not in section_ranges:
+            section_ranges[key] = [s.true_section, s.true_section]
+        else:
+            if s.true_section < section_ranges[key][0]:
+                section_ranges[key][0] = s.true_section
+            if s.true_section > section_ranges[key][1]:
+                section_ranges[key][1] = s.true_section
     
     # Create the LP problem
-    prob = LpProblem("Timetable_Optimization", LpMaximize)
+    prob = LpProblem("Timetable_Optimization", LpMinimize)
 
     # Decision Variables - General Assignments
     section_timeslot_room = LpVariable.dicts("Section_Timeslot_Room",
-                                              ((s.combined_ID, t, r.combined_name)
+                                              ((s.identifier(), t, r.identifier())
                                                for s in sections for t in Timeslot for r in rooms),
                                               cat='Binary')
-    
-    # Linked Variables - Count of assigned sections of each teacher in each timeslot
-    teacher_timeslot_count = LpVariable.dicts("Teacher_Timeslot_Count",
-                                              ((teacher.teacher_name, t) 
-                                               for teacher in teachers for t in Timeslot),
-                                              lowBound=0, cat='Integer')
-    
-    # Linking
-    for teacher in teachers:
-        for t in Timeslot:
-            prob += (teacher_timeslot_count[(teacher.teacher_name,t)] ==
-                     lpSum(section_timeslot_room[(s.combined_ID, t, r.combined_name)]
-                            for s in sections if teacher.teacher_name in s.teacher_List
-                            for r in rooms), 
-                     f"Link_Teacher_{teacher.teacher_name}_Timeslot_{t}")
-            
-    # Linked Variables - The day each teacher works
-    teacher_day_work = LpVariable.dicts("Teacher_Day_Work",
-                                        ((teacher.teacher_name, d) for teacher in teachers for d in Days),
-                                        cat='Binary')
-    
-    # Linking
-    for teacher in teachers:
-        for d in Days:
-            # Make sure it is 1 if the teacher has any timeslot assigned that day
-            prob += (teacher_day_work[(teacher.teacher_name,d)] * len(sections) >= lpSum(
-                teacher_timeslot_count[(teacher.teacher_name,t)]
-                for t in Timeslot if t.value in range(d.value * 6, (d.value + 1) * 6)),
-                     f"Link_Teacher_{teacher.teacher_name}_Day_{d}")
-            
-            # No need to explicitly link the other way since objective function benefits from minimizing days worked
-    
-    # Linked Variable - Maximum number of days any teacher works
-    max_teacher_days = LpVariable("Max_Teacher_Days", lowBound=0, cat='Integer')
+
+    # Maximum amount of room usage in any timeslot
+    max_room_usage = LpVariable("Max_Room_Usage", lowBound=0, cat='Integer')
 
     # Linking
-    for teacher in teachers:
-        # Make sure max_teacher_days is at least the days worked by each teacher
-        prob += (lpSum(teacher_day_work[(teacher.teacher_name,d)] for d in Days) <= max_teacher_days,
-                 f"Link_Max_Days_Teacher_{teacher.teacher_name}")
-        
-        # No need to explicitly link the other way since objective function benefits from minimizing max days worked
+    for t in Timeslot:
+        prob += (lpSum(section_timeslot_room[(s.identifier(), t, r.identifier())]
+                       for s in sections for r in rooms) <= max_room_usage,
+                 f"Link_Max_Room_Usage_Timeslot_{t}")
 
-    # Objective Function - Maximize quality of timetable
-    # Goal:
-    # 1. The lower the maximum number of days any teacher works, the better.
-    # 2. The higher the desirability score of assigned timeslots and rooms, the better.
 
-    prob += lpSum(
-        section_timeslot_room[(s.combined_ID, t, r.combined_name)] *
-        desirability_score(s, t, r, Teachers_Dict) * preference_weight
-        for s in sections for t in Timeslot for r in rooms
-    ) - (max_teacher_days * max_days_weight
-    ), "Total_Desirability_Score_Minimize_Max_Teacher_Days"
+    prob += (max_room_usage * day_weight) - lpSum(section_timeslot_room[(s.identifier(), t, r.identifier())] * assignment_score(s,r) * room_score_weight for s in sections for t in Timeslot for r in rooms), "Minimize_Max_Room_Usage"
 
     # Constraints
 
     # Each section must be assigned to the required number of timeslots
     for s in sections:
-        prob += (lpSum(section_timeslot_room[(s.combined_ID,t,r.combined_name)]
-                       for r in rooms for t in Timeslot) == s.slot_length,
-                 f"Section_{s.combined_ID}_Required_Timeslots")
+        prob += (lpSum(section_timeslot_room[(s.identifier(),t,r.identifier())]
+                       for r in rooms for t in Timeslot) == s.slot(),
+                 f"Section_{s.identifier()}_Required_Timeslots")
 
     # Each room can only host at most one section at a time
     for r in rooms:
         for t in Timeslot:
-            prob += (lpSum(section_timeslot_room[(s.combined_ID,t,r.combined_name)]
+            prob += (lpSum(section_timeslot_room[(s.identifier(),t,r.identifier())]
                            for s in sections) <= 1,
-                     f"Room_{r.combined_name}_Timeslot_{t}_Uniqueness")
+                     f"Room_{r.identifier()}_Timeslot_{t}_Uniqueness")
             
     # Each section must be assigned to at most one room at a time
     for s in sections:
         for t in Timeslot:
-            prob += (lpSum(section_timeslot_room[(s.combined_ID,t,r.combined_name)]
+            prob += (lpSum(section_timeslot_room[(s.identifier(),t,r.identifier())]
                            for r in rooms) <= 1,
-                     f"Section_{s.combined_ID}_Timeslot_{t}_Uniqueness")
-    
+                     f"Section_{s.identifier()}_Timeslot_{t}_Uniqueness")
+            
     # Assignment Restrictions
     for s in sections:
         # No crossing half-day or evening boundary
-        if s.slot_length == 2:
+        if s.slot() == 2:
             for t in Timeslot:  # Even timeslots only
-                if t.value % 2 == 0:
+                if t % 2 == 0:
                     for r in rooms:
-                        prob += (section_timeslot_room[(s.combined_ID,Timeslot(t.value),r.combined_name)] ==
-                                section_timeslot_room[(s.combined_ID,Timeslot(t.value+1),r.combined_name)],
-                                    f"Section_{s.combined_ID}_NoHalfDayBoundary_Timeslot_{t}_Room_{r.combined_name}")
+                        prob += (section_timeslot_room[(s.identifier(),t,r.identifier())] ==
+                                section_timeslot_room[(s.identifier(),t+1,r.identifier())],
+                                    f"Section_{s.identifier()}_NoHalfDayBoundary_Timeslot_{t}_Room_{r.identifier()}")
             
     # Section-Room Compatibility
     for s in sections:
         for r in rooms:
             if not section_room_compatibility(s, r):
-                prob += (lpSum(section_timeslot_room[(s.combined_ID, t, r.combined_name)] for t in Timeslot) == 0,
-                         f"Section_{s.combined_ID}_Room_{r.combined_name}_Incompatibility")
+                prob += (lpSum(section_timeslot_room[(s.identifier(), t, r.identifier())] for t in Timeslot) == 0,
+                         f"Section_{s.identifier()}_Room_{r.identifier()}_Incompatibility")
                     
     # Section-Timeslot Compatibility
     for s in sections:
         for t in Timeslot:
             if not section_timeslot_compatibility(s, t, student_exceptions_list, Teachers_Dict):
-                prob += (lpSum(section_timeslot_room[(s.combined_ID,t,r.combined_name)] for r in rooms) == 0,
-                         f"Section_{s.combined_ID}_Timeslot_{t}_Incompatibility")
+                prob += (lpSum(section_timeslot_room[(s.identifier(),t,r.identifier())] for r in rooms) == 0,
+                         f"Section_{s.identifier()}_Timeslot_{t}_Incompatibility")
                     
     # Section-Section Compatibility
     for i in range(len(sections)):
         for j in range(i + 1, len(sections)):
             s1 = sections[i]
             s2 = sections[j]
-            if not section_section_compatibility(s1, s2):
+            if not section_section_compatibility(s1, s2, section_ranges):
                 for t in Timeslot:
-                    prob += (lpSum(section_timeslot_room[(s1.combined_ID,t,r.combined_name)] for r in rooms) +
-                             lpSum(section_timeslot_room[(s2.combined_ID,t,r.combined_name)] for r in rooms) <= 1,
-                                f"Section_{s1.combined_ID}_Section_{s2.combined_ID}_Timeslot_{t}_Incompatibility")
-                    
+                    prob += (lpSum(section_timeslot_room[(s1.identifier(),t,r.identifier())] for r in rooms) +
+                             lpSum(section_timeslot_room[(s2.identifier(),t,r.identifier())] for r in rooms) <= 1,
+                                f"Section_{s1.identifier()}_Section_{s2.identifier()}_Timeslot_{t}_Incompatibility")
+
     # Solve the problem
     solver = PULP_CBC_CMD(msg=1, timeLimit=timelimit)
+    start_time = time.time()
     prob.solve(solver)
-    print("Status:", LpStatus[prob.status])
-    print(max_teacher_days.varValue)
+    end_time = time.time()
+    print(f"Time taken: {end_time - start_time} seconds")
+    print(f"Number of variables: {len(prob.variables())}")
+    print(f"Number of constraints: {len(prob.constraints)}")
+    print(f"Status: {LpStatus[prob.status]}")
+    print(f"Objective value: {prob.objective.value()}")
     return section_timeslot_room, prob.status
 
-def parseSections(file):
-    sections_data = file
-    sections = []
-    for section in sections_data:
-        faculty_ID = section['คณะ']
-        department_ID = section['ภาควิชา']
-        year = int(section['ชั้นปี'])
-        subject_ID = section['รหัสวิชา']
-        section_ID = [section['กลุ่มเรียน']]
-        paired_section_ID = [section['กลุ่มจับคู่']]
-        hour = int(section['hour'])
-        enroll = int(section['จำนวนนักศึกษา'])
-        teacher = section['อาจารย์ผู้สอน']
-        acceptable_room = section['Acceptable_Room_Types']
-        type = section['ประเภท']
-        if hour <= 4:
-            section_obj = Section(
-                faculty_ID=faculty_ID,
-                department_ID=department_ID,
-                year=year,
-                subject_ID=subject_ID,
-                section_ID=section_ID,
-                paired_section_ID=paired_section_ID,
-                hour_length=hour,
-                enrollment_limit=enroll,
-                teacher_List=teacher,
-                acceptable_room_types=acceptable_room,
-                section_type=type
-            )
-            sections.append(section_obj)
+def process_sections():
+    sections = database().readSection()
+    section_objects = []
+    for s in sections:
+        if s['Hour'] <= 4:
+            section_obj = SectionObject()
+            section_obj.faculty = s['Faculty']
+            section_obj.department = s['Department']
+            section_obj.year = s['Year']
+            section_obj.subject_id = s['Subject_ID']
+            section_obj.subject_name = s['Subject_Name']
+            section_obj.section = s['Section']
+            section_obj.hour = s['Hour']
+            section_obj.enrollment = s['Enrollment']
+            section_obj.type = s['Type']
+            section_obj.teacher = s['Teacher']
+            section_obj.acceptable_roomtype = s['Room_Type']
+            section_obj.isElective = s['Elective']
+            section_obj.true_section = s['Section']
+            section_objects.append(section_obj)
         else:
-            hour = hour/2
-            section_obj1 = Section(
-                faculty_ID=faculty_ID,
-                department_ID=department_ID,
-                year=year,
-                subject_ID=subject_ID,
-                section_ID=section_ID,
-                paired_section_ID=paired_section_ID,
-                hour_length=hour,
-                enrollment_limit=enroll,
-                teacher_List=teacher,
-                acceptable_room_types=acceptable_room,
-                section_type=type,
-                discriminator='_1'
-            )
-            section_obj2 = Section(
-                faculty_ID=faculty_ID,
-                department_ID=department_ID,
-                year=year,
-                subject_ID=subject_ID,
-                section_ID=section_ID,
-                paired_section_ID=paired_section_ID,
-                hour_length=hour,
-                enrollment_limit=enroll,
-                teacher_List=teacher,
-                acceptable_room_types=acceptable_room,
-                section_type=type,
-                discriminator='_2'
-            )
-            sections.append(section_obj1)
-            sections.append(section_obj2)
-    return sections
+            for i in range(2):
+                section_obj = SectionObject()
+                section_obj.faculty = s['Faculty']
+                section_obj.department = s['Department']
+                section_obj.year = s['Year']
+                section_obj.subject_id = s['Subject_ID']
+                section_obj.subject_name = s['Subject_Name']
+                section_obj.section = f"{s['Section']}_{i+1}"
+                section_obj.hour = s['Hour'] / 2
+                section_obj.enrollment = s['Enrollment']
+                section_obj.type = s['Type']
+                section_obj.teacher = s['Teacher']
+                section_obj.acceptable_roomtype = s['Room_Type']
+                section_obj.isElective = s['Elective']
+                section_obj.true_section = s['Section']
+                section_objects.append(section_obj)
+    return section_objects
 
-def parseTeacher(file):
-    teacher_data = file
-    teachers = []
-    for td in teacher_data:
-        preferred_times = [Timeslot(int(ts)) for ts in td['preferred_times']]
-        unavailable_times = [Timeslot(int(ts)) for ts in td['unavailable_times']]
-        teacher = Teacher(td['name'], td['name'], unavailable_times, preferred_times)
-        teachers.append(teacher)
-    return teachers
+def process_teachers():
+    teachers = database().readTeacher()
+    teacher_objects = []
+    for t in teachers:
+        teacher_obj = TeacherObject()
+        teacher_obj.name = t['Name']
+        teacher_obj.unavailable_times = t['Unavailable_Time']
+        teacher_objects.append(teacher_obj)
+    return teacher_objects
 
-def parseRooms(file):
-    room_data = file
-    rooms = []
-    for rd in room_data:
-        name = rd['Room_Name']
-        building = rd['Building_Name']
-        size = rd['Capacity']
-        type = rd['Room_Type']
-        room = Room(name,building,size,type)
-        rooms.append(room)
-    return rooms
+def process_rooms():
+    rooms = database().readRoom()
+    room_objects = []
+    for r in rooms:
+        room_obj = RoomObject()
+        room_obj.building = r['Building']
+        room_obj.name = r['Room']
+        room_obj.capacity = r['Capacity']
+        room_obj.type = r['Room_Type']
+        room_obj.faculty = r['Faculty']
+        room_obj.department = r['Department']
+        room_objects.append(room_obj)
+    return room_objects
 
-def parseExceptions(file):
-    student_exceptions_data = file
-    student_exceptions_list = []
-    for sed in student_exceptions_data:
-        faculty_ID = sed['DEPARTMENT_ID']
-        year = sed['YEAR']
-        for ts in sed['Timeslots']:
-            timeslot = Timeslot(int(ts))
-            student_exceptions_list.append((faculty_ID, year, timeslot))
-    return student_exceptions_list
+def process_exceptions():
+    exceptions = database().readException()
+    exception_list = []
+    for e in exceptions:
+        for t in e['Unavailable_Time']:
+            exception = (e['Faculty'], e['Department'], e['Year'], t)
+            exception_list.append(exception)
+    return exception_list
+
+def initiate(timelimit=300):
+    rooms = process_rooms()
+    teachers = process_teachers()
+    sections = process_sections()
+    exceptions = process_exceptions()
+    result, status = generate_timetable(rooms, teachers, sections, exceptions, timelimit=timelimit)
+    if status == 1:
+        database().resetAssignment()
+        output_dict = writeOutput(result, status, sections, rooms)
+        # database().createAssignmentFromSolver(output_dict)
+        print("Timetable generated successfully!")
+    else:
+        print("Failed to generate timetable.")
 
 def writeOutput(timetable,status,sections,rooms,filePath = None):
     if(status != 1):
         return {"Status" : LpStatus[status]}
     assignments = []
     for s in sections:
-        assignment = {}
-        assignment['subject'] = s.subject_ID
-        assignment['sections'] = s.section_ID
-        selected_time = []
         for t in Timeslot:
             for r in rooms:
-                if timetable[(s.combined_ID, t, r.combined_name)].varValue == 1:
-                    selected_time.append(t.value)
-                    selected_room = r.combined_name
-        assignment['time'] = selected_time
-        assignment['room'] = selected_room
-        assignments.append(assignment)
+                if timetable[(s.identifier(), t, r.identifier())].varValue == 1:
+                    assignment = {
+                        "subject": s.subject_id,
+                        "section": s.true_section,
+                        "building": r.building,
+                        "room": r.name,
+                        "time": t
+                    }
+                    assignments.append(assignment)
+    database().createAssignment(assignments)
 
     if filePath is not None:
         with open(filePath, 'w', encoding='utf-8') as f:
@@ -307,87 +295,5 @@ def writeOutput(timetable,status,sections,rooms,filePath = None):
 
     return assignments
 
-def verifyTimetable(timetable,sections,rooms,teachers,exceptions):
-    teachers_dict = {t.teacher_name: t for t in teachers}
-    for section in sections:
-        for timeslot in Timeslot:
-            for room in rooms:
-                if(timetable[(section.combined_ID, timeslot, room.combined_name)].varValue == 1):
-                    if not section_room_compatibility(section,room):
-                        return False
-                    if not section_timeslot_compatibility(section,timeslot,exceptions,teachers_dict):
-                        return False
-    for timeslot in Timeslot:
-        sections_in_slot = []
-        for section in sections:
-            for room in rooms:
-                if timetable[(section.combined_ID, timeslot, room.combined_name)].varValue == 1 and section not in sections_in_slot:
-                    sections_in_slot.append(section)
-                    if timeslot.value > Timeslot.Sat_4.value:
-                        return False
-                    if timeslot.value % 6 > 3 and section.hour_length >= 4:
-                        return False
-        for i in range(len(sections_in_slot)):
-            for j in range(i + 1, len(sections_in_slot)):
-                s1 = sections_in_slot[i]
-                s2 = sections_in_slot[j]
-                if not section_section_compatibility(s1,s2):
-                    return False
-    return True
-
-def findBadAssignments(assignments, sections, teachers):
-    teachers_dict = {t.teacher_name: t for t in teachers}
-    bad_assignments_list = []
-    for assignment in assignments:
-        subject = assignment['subject']
-        section_IDs = assignment['sections']
-        timeslots = assignment['time']
-        # find teacher who teaches this section
-        for s in sections:
-            if s.subject_ID == subject and s.section_ID == section_IDs:
-                section_obj = s
-                break
-        teachers = section_obj.teacher_List
-        for teacher_name in teachers:
-            teacher_obj = teachers_dict[teacher_name]
-            if teacher_obj.preferred_times:
-                for ts in timeslots:
-                    timeslot = Timeslot(ts)
-                    if timeslot not in teacher_obj.preferred_times:
-                        bad_assignments_list.append({
-                            'teacher': teacher_name,
-                            'preference': teacher_obj.preferred_times,
-                            'subject': subject,
-                            'sections': section_IDs,
-                            'time': timeslots,
-                            'room': assignment['room']
-                        })
-    return bad_assignments_list
-    
-
-
 if __name__ == "__main__":
-
-    import json
-
-    db = database()
-
-    with open('TestData/CS_Rooms.json', 'r', encoding='utf-8') as f:
-        rooms = parseRooms(json.load(f))
-
-    with open('TestData/Full_Teachers.json', 'r', encoding='utf-8') as f:
-        teachers = parseTeacher(json.load(f))
-
-    sections = parseSections(db.readSections())
-
-    with open('TestData/CS_Student_Exceptions.json', 'r', encoding='utf-8') as f:
-        student_exceptions_list = parseExceptions(json.load(f))
-
-    # Generate Timetable
-    timetable,status = generate_timetable(rooms, teachers, sections, student_exceptions_list, timelimit=300)
-
-    db = database()
-
-    db.writeResult(writeOutput(timetable,status,sections,rooms,'TestResult/Test.json'))
-
-    print(verifyTimetable(timetable,sections,rooms,teachers,student_exceptions_list))
+    initiate(300)
